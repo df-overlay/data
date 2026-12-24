@@ -1,0 +1,45 @@
+name: Update web catalog
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency: web-catalog
+
+jobs:
+  update:
+    if: github.event.release.prerelease == false && github.event.release.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Download latest web catalog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download --repo "$GITHUB_REPOSITORY" --pattern web-catalog.json
+
+      - name: Install on Ubuntu
+        shell: bash
+        env:
+          WEB_HOST: ${{ secrets.WEB_HOST }}
+          WEB_SSH_KEY: ${{ secrets.WEB_SSH_KEY }}
+          WEB_SSH_PORT: ${{ vars.WEB_SSH_PORT || '22' }}
+        run: |
+          set -euo pipefail
+          : "${WEB_HOST:?Set WEB_HOST in Actions secrets}"
+          : "${WEB_SSH_KEY:?Set WEB_SSH_KEY in Actions secrets}"
+          test -s web-catalog.json
+          umask 077
+          printf '%s\n' "$WEB_SSH_KEY" | tr -d '\r' > "$RUNNER_TEMP/web_key"
+          unset WEB_SSH_KEY
+          options=(-i "$RUNNER_TEMP/web_key" -o "Port=$WEB_SSH_PORT" -o BatchMode=yes
+                   -o IdentitiesOnly=yes -o "UserKnownHostsFile=$RUNNER_TEMP/known_hosts")
+          host="ubuntu@$WEB_HOST"
+          # Trust the first connection in EACH job. Only later connections in this job
+          # are checked against that server key. There is no cross-run identity check.
+          ssh "${options[@]}" -o StrictHostKeyChecking=accept-new "$host" 'mkdir -p /home/ubuntu/df-web/data'
+          options+=(-o StrictHostKeyChecking=yes)
+          scp "${options[@]}" web-catalog.json "$host:/home/ubuntu/df-web/data/.web-catalog.tmp"
+          ssh "${options[@]}" "$host" 'cd /home/ubuntu/df-web/data && chmod 644 .web-catalog.tmp && mv -f .web-catalog.tmp web-catalog.json'
