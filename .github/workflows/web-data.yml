@@ -13,12 +13,51 @@ jobs:
   update:
     if: github.event.release.prerelease == false && github.event.release.draft == false
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
-      - name: Download latest web catalog
+      - name: Check out the shared DFO reader
+        uses: actions/checkout@v7
+        with:
+          repository: df-overlay/format
+          ref: main
+          path: df-format
+          persist-credentials: false
+      - name: Build the catalog exporter
+        working-directory: df-format
+        run: cargo build --locked --features web --bin df-web-catalog
+
+      # Resolve latest once, including on retries of an older release.
+      - name: Download the latest official DFO
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release download --repo "$GITHUB_REPOSITORY" --pattern web-catalog.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release view --repo "$GITHUB_REPOSITORY" --json tagName,body > release.json
+          tag=$(jq -er '.tagName' release.json)
+          [[ "$tag" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}(-[0-9]+)?$ ]]
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern translation.dfo
+
+      - name: Verify signature, decrypt DFO and check web catalog hash
+        env:
+          SIGNING_PUBLIC_KEY: ${{ secrets.DFO_SIGNING_PUBLIC_KEY_BASE64 }}
+          CONTENT_ID: ${{ secrets.DFO_CONTENT_ID_BASE64 }}
+          CONTENT_KEY: ${{ secrets.DFO_CONTENT_KEY_BASE64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${SIGNING_PUBLIC_KEY:?Set DFO_SIGNING_PUBLIC_KEY_BASE64 in Actions secrets}"
+          : "${CONTENT_ID:?Set DFO_CONTENT_ID_BASE64 in Actions secrets}"
+          : "${CONTENT_KEY:?Set DFO_CONTENT_KEY_BASE64 in Actions secrets}"
+          umask 077
+          keys=$(mktemp -d "$RUNNER_TEMP/dfo-keys.XXXXXXXX")
+          trap 'rm -rf -- "$keys"' EXIT
+          decode() { printf '%s' "$1" | tr -d '[:space:]' | base64 --decode > "$keys/$2"; }
+          decode "$SIGNING_PUBLIC_KEY" signing.pub
+          decode "$CONTENT_ID" content.id
+          decode "$CONTENT_KEY" content.key
+          unset SIGNING_PUBLIC_KEY CONTENT_ID CONTENT_KEY
+          df-format/target/debug/df-web-catalog release.json translation.dfo "$keys" web-catalog.json
 
       - name: Install on Ubuntu
         shell: bash
@@ -32,6 +71,7 @@ jobs:
           : "${WEB_SSH_KEY:?Set WEB_SSH_KEY in Actions secrets}"
           test -s web-catalog.json
           umask 077
+          trap 'rm -f -- "$RUNNER_TEMP/web_key"' EXIT
           printf '%s\n' "$WEB_SSH_KEY" | tr -d '\r' > "$RUNNER_TEMP/web_key"
           unset WEB_SSH_KEY
           options=(-i "$RUNNER_TEMP/web_key" -o "Port=$WEB_SSH_PORT" -o BatchMode=yes
